@@ -498,6 +498,9 @@ actor 的方案，还在等回复。这次只堵已确认会崩的「读分数�
 
 **若理由失效**：TSan 或崩溃报告指到 `lyricsOffset` 的 setter，就把它的写入放进 `performOnLyricsDisplayQueue`。
 
+**2026-12-22 不再适用**：setter 的写入已移进 `performOnLyricsDisplayQueue`。不是因为发现了竞争，而是它现在还要更新
+只在歌词队列上读写的偏移记录（提案《记住每首歌的歌词偏移》）。
+
 ## 2026-12-04 · 首次代码库体检
 
 体检报告是 [CodebaseAudit20261204](Reviews/CodebaseAudits/CodebaseAudit20261204.md)，其中确认和待确认的严重 bug 都定为要修。
@@ -941,3 +944,55 @@ Finder 的文件名（`LyricsStoragePolicyTests` 里有回归测试）。下面�
 **裁决：误报。** Swift Testing 为顶层自由 `@Test` 生成的测试标识符包含源文件名（如 `LyricsXFoundationTests/KaraokeLineTimingTests.swift:22:1/...`），`--filter` 直接匹配文件名。实测执行 `swift test --package-path LyricsXPackage --filter "KaraokeLineTimingTests|MenuBarLyricsLinePolicyTests"` 实际运行并通过了全部 19 条测试（`Test run with 19 tests in 0 suites passed`）。
 
 **复核方式**：直接运行 `queued-build swift test --package-path LyricsXPackage --filter "KaraokeLineTimingTests|MenuBarLyricsLinePolicyTests"` 观察运行条数。
+
+## 2026-12-22 · 记住每首歌的歌词偏移（自审）
+
+### 手动写入「音乐」之后，同一首歌里再调的偏移不写回 —— 不修
+
+**发现内容**：屏幕上是「音乐」内嵌歌词、开着「转换为普通LRC」时，点「写入歌词到 iTunes」会把「音乐」里的歌词换成平移过的
+文本。偏移协调器手里仍是载入时的原文，同一首歌里再调偏移，切歌时原文对不上、不写回，后调的那部分下次播放也找不到。
+
+**裁决：不修。** 要在同一首歌里手动写入之后又调一次偏移才会遇到，结果只是少了后调的那一点，歌词不会坏；再点一次「写入歌词
+到 iTunes」就好。要修得让写入器在写完后通知协调器换掉原文，多一条跨队列的回路，不划算。
+
+**若理由失效**：有用户反馈，或写入器因为别的原因已经会通知写入结果时，顺手接上。
+
+## 2026-12-24 · 在 Finder 里预览 LRCX 歌词（提案 0040，自审）
+
+### 预览里看不到整行方括号的歌词，以及 `】` 之后的文字 —— 不修
+
+**发现内容**：`[00:07.648][本作品已获得正版授权……]` 整行不显示；`[00:41.593]【双笙】诗人：` 只剩「双笙」，还被当成译文。
+
+**裁决：不修。** 这是 LyricsKit 的解析规则：时间标签后面紧跟方括号的是附件行，`【】` 里的是译文。App 里显示的也是这样，预览跟着 App，
+不另立一套规则。
+
+**若理由失效**：LyricsKit 改了这两条规则，预览会自动跟上。
+
+### 恶意构造的文本让解析时间按长度平方增长 —— 不修
+
+**发现内容**：一行 `[` 后面跟十几万个 `:` 而没有 `]`，正则要从每个冒号扫到行尾；`[fu]` 附件里的一长串 `<` 同理。
+
+**裁决：不修。** 只有专门构造的文件才会这样，后果只是预览出不来：扩展是独立的进程，不影响 Finder 和 App。文件大小已限制在 1 MB。
+
+**若理由失效**：真实的歌词文件触发了它，就去 LyricsKit 里改正则。
+
+### 不带 BOM 的 UTF-16 英文歌词会按 UTF-8 读 —— 不修
+
+**发现内容**：全是 ASCII 字符的 UTF-16 文件，夹着空字符也是合法的 UTF-8，时间标签因此认不出。
+
+**裁决：不修。** Windows 记事本存的 UTF-16 都带 BOM，能认出来；构造不出常见来源。
+
+### 分钟写成负零的时间（`[-0:30.000]`）显示成 `00:30` —— 不修
+
+**发现内容**：LyricsKit 把它读成正的 30 秒，预览看不出它原本是负数，照常显示时间。
+
+**裁决：不修。** App 读到的也是 30 秒，两边一致；歌词库里没有负数时间的文件。
+
+**若理由失效**：LyricsKit 修正了负零，预览会自动跟上。
+
+### 全角数字的时间标签让 LyricsKit 崩溃 —— 只在预览这条入口挡住
+
+**发现内容**：`[１:00]` 在 `resolveTimeTag(_:)` 的强制解包处崩溃（2026-12 已裁决不修，见上文「其余建议级发现」）。
+
+**裁决：扩展里挡住，LyricsKit 仍不改。** 预览会读到任何来历的 `.lrc`，所以 `LyricsPreviewDocument` 解析前先把行首时间标签的数字换成
+ASCII，由 `readsTimesInOtherDigits` 等测试守着。App 打开同样的文件仍会崩溃，留给 LyricsKit 下一次发版时一起修。

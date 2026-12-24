@@ -1,12 +1,14 @@
 import AppKit
 import LyricsAppleMusicUI
+import LyricsAppCore
 import Combine
-import GenericID
 import KeyboardShortcuts
 import LyricsFoundation
 import LyricsSettings
+import LyricsUtilities
 import MusicKit
 import MusicPlayer
+import OpenCC
 import Sparkle
 import Semver
 import FoundationToolbox
@@ -22,6 +24,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     /// as well as here, and for the reads and subscriptions of delegate
     /// methods that are not isolated to the main actor.
     @Dependency(\.settingsSnapshot) private var settingsSnapshot
+    @Dependency(\.lyricsPlayback) private var lyricsPlayback
 
     private var settingsObservations = Set<AnyCancellable>()
 
@@ -33,6 +36,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     @IBOutlet var statusBarMenu: NSMenu!
 
     private var localLyricsMenuController: LocalLyricsMenuController?
+    private let lyricsExportController = LyricsExportController()
 
     /// The status menu items that switch the menu bar lyrics and the desktop
     /// lyrics on and off. Their items do not retain them.
@@ -104,18 +108,46 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     lazy var settingsWindowController = LyricsXSettingsWindowController(style: settingsWindowStyleAtLaunch())
 
     func applicationDidFinishLaunching(_ aNotification: Notification) {
+        #if DEBUG
+        let runtimeConfiguration = LyricsAppConfiguration.development
+        #else
+        let runtimeConfiguration = LyricsAppConfiguration.production
+        #endif
+        LyricsAppRuntime.configure(
+            configuration: runtimeConfiguration,
+            environment: LyricsAppEnvironment(
+                convertChineseText: { ChineseConverter.shared?.convert($0) ?? $0 },
+                terminateApplication: {
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated {
+                            NSApplication.shared.terminate(nil)
+                        }
+                    } else {
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                NSApplication.shared.terminate(nil)
+                            }
+                        }
+                    }
+                }
+            )
+        )
         UserDefaultsMigrator.shared.migrateFromSandboxIfNeeded()
         // Both migrations read raw persisted values, so they have to run before
         // `register(defaults:)` puts fallbacks in front of them.
         UserDefaultsMigrator.shared.migrateSourceOrderingModeIfNeeded()
         registerUserDefaults()
         // After both UserDefaults migrations, which the settings migration
-        // copies from, and before AppController, the first to read a setting.
-        // SettingsAccess is main-actor isolated, and this delegate method
-        // always runs on the main thread.
+        // copies from, and before LyricsPlaybackCoordinator, the first to read
+        // a setting. SettingsAccess is main-actor isolated, and this delegate
+        // method always runs on the main thread.
         MainActor.assumeIsolated { loadSettings() }
 
-        let controller = AppController.shared
+        // Resolving the coordinator only creates it. Starting it is a step of
+        // its own, because it waits for the lyrics display queue, which must
+        // not happen while the dependency is being resolved.
+        let controller = lyricsPlayback
+        controller.start()
 
         karaokeLyricsWC = KaraokeLyricsWindowController()
         karaokeLyricsWC?.showWindow(nil)
@@ -147,7 +179,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
         lyricsOffsetTextField.bind(
             .value,
             to: controller,
-            withKeyPath: #keyPath(AppController.lyricsOffset)
+            withKeyPath: #keyPath(LyricsPlaybackCoordinator.lyricsOffset)
         )
 
         // KeyboardShortcuts is main-actor isolated, and this delegate method
@@ -297,10 +329,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
 
     func applicationWillTerminate(_ aNotification: Notification) {
         performOnLyricsDisplayQueue {
-            if AppController.shared.currentLyrics?.metadata.needsPersist == true {
-                AppController.shared.currentLyrics?.persist()
+            if lyricsPlayback.currentLyrics?.metadata.needsPersist == true {
+                lyricsPlayback.currentLyrics?.persist()
             }
-            AppController.shared.retireWidgetSnapshot()
+            lyricsPlayback.retireWidgetSnapshot()
         }
         let generalSettings = settingsSnapshot.current.general
         if generalSettings.launchAndQuitWithPlayer {
@@ -409,7 +441,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(writeToiTunes(_:))?:
-            return selectedPlayer.name == .appleMusic && AppController.shared.currentLyrics != nil
+            return selectedPlayer.name == .appleMusic && lyricsPlayback.currentLyrics != nil
+        case #selector(writeToLRC(_:))?, #selector(writeToLRCX(_:))?:
+            return lyricsExportController.canExport
         case #selector(searchLyrics(_:))?:
             return selectedPlayer.currentTrack != nil
         case #selector(nextLyricsCandidate(_:))?:
@@ -420,7 +454,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.item(withTag: 202)?.isEnabled = AppController.shared.currentLyrics != nil
+        menu.item(withTag: 202)?.isEnabled = lyricsPlayback.currentLyrics != nil
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -495,13 +529,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     }
 
     private func stepLyricsOffset(_ direction: LyricsOffsetStepPolicy.Direction) {
-        let controller = AppController.shared
+        let controller = lyricsPlayback
         controller.lyricsOffset = LyricsOffsetStepPolicy.offset(steppedFrom: controller.lyricsOffset, direction: direction)
     }
 
     @IBAction func showCurrentLyricsInFinder(_ sender: Any?) {
         let localURL = performOnLyricsDisplayQueue { () -> URL? in
-            guard let lyrics = AppController.shared.currentLyrics else {
+            guard let lyrics = lyricsPlayback.currentLyrics else {
                 return nil
             }
             if lyrics.metadata.needsPersist {
@@ -519,7 +553,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
         guard let track = selectedPlayer.currentTrack else {
             return
         }
-        AppController.shared.writeLyricsToMusic(for: track, automatically: false)
+        lyricsPlayback.writeLyricsToMusic(for: track, automatically: false)
+    }
+
+    @IBAction func writeToLRC(_ sender: Any?) {
+        lyricsExportController.export(as: .lrc)
+    }
+
+    @IBAction func writeToLRCX(_ sender: Any?) {
+        lyricsExportController.export(as: .lrcx)
     }
 
     @IBAction func searchLyrics(_ sender: Any?) {
@@ -528,7 +570,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     }
 
     var canEditCurrentLyrics: Bool {
-        let lyrics = AppController.shared.currentLyrics
+        let lyrics = lyricsPlayback.currentLyrics
         let track = selectedPlayer.currentTrack
         let canCreateBlankFile = track.flatMap {
             settingsSnapshot.lyricsSavingDestination(
@@ -556,7 +598,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
         }
 
         let existingLyricsTarget = performOnLyricsDisplayQueue { () -> ExistingLyricsEditTarget in
-            guard let lyrics = AppController.shared.currentLyrics else {
+            guard let lyrics = lyricsPlayback.currentLyrics else {
                 return .noLyrics
             }
             guard selectedPlayer.currentTrack?.id == track.id else {
@@ -649,14 +691,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     }
 
     @IBAction func nextLyricsCandidate(_ sender: Any?) {
-        AppController.shared.advanceToNextLyricsCandidate()
+        lyricsPlayback.advanceToNextLyricsCandidate()
     }
 
     /// The switch itself reports back asynchronously — the replenish path has to
     /// finish a search first — so both paths are answered from one subscription
     /// rather than from the action's return value.
     private func observeLyricsCandidateSwitches() {
-        lyricsCandidateSwitchCancellable = AppController.shared.lyricsCandidateSwitchOutcomes
+        lyricsCandidateSwitchCancellable = lyricsPlayback.candidateSwitchOutcomes
             .receive(on: DispatchQueue.main)
             .sink { outcome in
                 Task { @MainActor in
@@ -693,11 +735,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
         }
         defaults[.noSearchingTrackIds].append(track.id)
         if settingsSnapshot.current.lab.writeToiTunesAutomatically {
-            AppController.shared.removeRejectedLyricsFromMusic(of: track)
+            lyricsPlayback.removeRejectedLyricsFromMusic(of: track)
         }
         removeRejectedLyricsFile()
-        AppController.shared.currentLyrics = nil
-        AppController.shared.cancelLyricsSearches()
+        lyricsPlayback.currentLyrics = nil
+        lyricsPlayback.cancelLyricsSearches()
     }
 
     @IBAction func doNotSearchLyricsForThisAlbum(_ sender: Any?) {
@@ -707,11 +749,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
         }
         defaults[.noSearchingAlbumNames].append(album)
         if settingsSnapshot.current.lab.writeToiTunesAutomatically {
-            AppController.shared.removeRejectedLyricsFromMusic(of: track)
+            lyricsPlayback.removeRejectedLyricsFromMusic(of: track)
         }
         removeRejectedLyricsFile()
-        AppController.shared.currentLyrics = nil
-        AppController.shared.cancelLyricsSearches()
+        lyricsPlayback.currentLyrics = nil
+        lyricsPlayback.cancelLyricsSearches()
     }
 
     /// Deletes LyricsX's own copy of the lyrics the user just rejected, so the
@@ -719,7 +761,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     /// alone: it is the user's, not LyricsX's to delete.
     private func removeRejectedLyricsFile() {
         guard let fileURL = LyricsStoragePolicy.fileToRemoveWhenRejected(
-            localURL: AppController.shared.currentLyrics?.metadata.localURL,
+            localURL: lyricsPlayback.currentLyrics?.metadata.localURL,
             defaultDirectoryURL: settingsSnapshot.lyricsDefaultSavingDirectory,
             customDirectoryURL: settingsSnapshot.lyricsCustomSavingPath
         ) else {
