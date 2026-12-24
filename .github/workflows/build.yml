@@ -14,7 +14,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    # GitHub is short of arm64 macOS machines, and jobs asking for one are
+    # cancelled after 15 minutes. An Intel one builds both architectures too.
+    runs-on: macos-26-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.4.app/Contents/Developer
 
@@ -59,12 +61,21 @@ jobs:
           -project LyricsX.xcodeproj \
           -scheme LyricsX \
           -configuration Release \
-          -destination "platform=macOS" \
+          -destination "generic/platform=macOS" \
           -derivedDataPath ${{ runner.temp }}/DerivedData \
           -skipMacroValidation \
           CODE_SIGN_IDENTITY="-" \
           CODE_SIGNING_REQUIRED=NO \
           CODE_SIGNING_ALLOWED=NO
+
+    - name: Verify architectures
+      run: |
+        APP_BINARY="${{ runner.temp }}/DerivedData/Build/Products/Release/LyricsX.app/Contents/MacOS/LyricsX"
+        ARCHITECTURES="$(lipo -archs "$APP_BINARY")"
+        echo "Architectures: $ARCHITECTURES"
+        for architecture in arm64 x86_64; do
+          [[ " $ARCHITECTURES " == *" $architecture "* ]] || { echo "::error::LyricsX has no $architecture"; exit 1; }
+        done
 
     - name: Prepare Artifact
       run: |
